@@ -18,7 +18,7 @@ import org.springframework.security.oauth2.core.oidc.user.DefaultOidcUser;
 import org.springframework.security.oauth2.core.oidc.user.OidcUser;
 import org.springframework.security.oauth2.jwt.ReactiveJwtDecoder;
 import org.springframework.security.web.server.context.SecurityContextServerWebExchange;
-import org.springframework.security.web.server.context.ServerSecurityContextRepository;
+import org.springframework.security.web.server.context.WebSessionServerSecurityContextRepository;
 import org.springframework.web.server.ServerWebExchange;
 import org.springframework.web.server.WebFilter;
 import org.springframework.web.server.WebFilterChain;
@@ -46,7 +46,6 @@ public class OAuth2SessionRefreshWebFilter implements WebFilter {
     private final ReactiveJwtDecoder jwtDecoder;
     private final KeycloakAuthoritiesExtractor authoritiesExtractor;
     private final RedisRefreshLockService refreshLockService;
-    private final ServerSecurityContextRepository securityContextRepository;
     private final Duration refreshClockSkew;
     private final Duration lockTtl;
     private final Duration refreshRequestTimeout;
@@ -60,7 +59,6 @@ public class OAuth2SessionRefreshWebFilter implements WebFilter {
             ReactiveJwtDecoder jwtDecoder,
             KeycloakAuthoritiesExtractor authoritiesExtractor,
             RedisRefreshLockService refreshLockService,
-            ServerSecurityContextRepository securityContextRepository,
             Duration refreshClockSkew,
             Duration lockTtl,
             Duration refreshRequestTimeout,
@@ -73,7 +71,6 @@ public class OAuth2SessionRefreshWebFilter implements WebFilter {
                 jwtDecoder,
                 authoritiesExtractor,
                 refreshLockService,
-                securityContextRepository,
                 refreshClockSkew,
                 lockTtl,
                 refreshRequestTimeout,
@@ -89,7 +86,6 @@ public class OAuth2SessionRefreshWebFilter implements WebFilter {
             ReactiveJwtDecoder jwtDecoder,
             KeycloakAuthoritiesExtractor authoritiesExtractor,
             RedisRefreshLockService refreshLockService,
-            ServerSecurityContextRepository securityContextRepository,
             Duration refreshClockSkew,
             Duration lockTtl,
             Duration refreshRequestTimeout,
@@ -102,7 +98,6 @@ public class OAuth2SessionRefreshWebFilter implements WebFilter {
         this.jwtDecoder = jwtDecoder;
         this.authoritiesExtractor = authoritiesExtractor;
         this.refreshLockService = refreshLockService;
-        this.securityContextRepository = securityContextRepository;
         this.refreshClockSkew = refreshClockSkew;
         this.lockTtl = lockTtl;
         this.refreshRequestTimeout = refreshRequestTimeout;
@@ -297,15 +292,15 @@ public class OAuth2SessionRefreshWebFilter implements WebFilter {
             ServerWebExchange exchange,
             SecurityContext context
     ) {
-        // DefaultReactiveOAuth2AuthorizedClientManager has already placed the refreshed
-        // authorized client into this WebSession. One explicit save persists both it and
-        // the refreshed SecurityContext before the distributed lock is released.
-        return securityContextRepository.save(exchange, context)
-                .then(exchange.getSession().flatMap(session -> session.save()
-                        .doOnSuccess(ignored -> log.debug(
-                                "OAuth2 refresh persisted: session={}",
-                                sessionFingerprint(session.getId())
-                        ))));
+        // Login uses the repository's save() to rotate the session ID. During refresh
+        // that would rename the Redis key under requests still using the same cookie.
+        return exchange.getSession().flatMap(session -> {
+            session.getAttributes().put(
+                    WebSessionServerSecurityContextRepository.DEFAULT_SPRING_SECURITY_CONTEXT_ATTR_NAME, context);
+            // The client manager already updated this session. Persist both under the lock.
+            return session.save().doOnSuccess(ignored -> log.debug(
+                    "OAuth2 refresh persisted: session={}", sessionFingerprint(session.getId())));
+        });
     }
 
     private Mono<RefreshOutcome> handleRefreshFailure(

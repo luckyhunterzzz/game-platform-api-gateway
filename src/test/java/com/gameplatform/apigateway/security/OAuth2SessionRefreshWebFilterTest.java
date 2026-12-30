@@ -2,6 +2,17 @@ package com.gameplatform.apigateway.security;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
+import org.springframework.data.redis.core.ReactiveRedisTemplate;
+import org.springframework.data.redis.core.ReactiveStringRedisTemplate;
+import org.springframework.data.redis.serializer.RedisSerializationContext;
+import org.springframework.data.redis.serializer.RedisSerializer;
+import org.springframework.session.data.redis.ReactiveRedisSessionRepository;
+import org.springframework.session.web.server.session.SpringSessionWebSessionStore;
+import org.springframework.security.core.context.SecurityContextImpl;
+import org.springframework.security.oauth2.client.web.server.WebSessionServerOAuth2AuthorizedClientRepository;
+import org.springframework.security.web.server.context.WebSessionServerSecurityContextRepository;
 import org.springframework.http.HttpCookie;
 import org.springframework.http.HttpStatus;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
@@ -20,8 +31,9 @@ import org.springframework.security.oauth2.core.OAuth2Error;
 import org.springframework.security.oauth2.core.user.DefaultOAuth2User;
 import org.springframework.security.oauth2.jwt.ReactiveJwtDecoder;
 import org.springframework.security.oauth2.jwt.Jwt;
-import org.springframework.security.web.server.context.ServerSecurityContextRepository;
 import org.springframework.web.server.WebSession;
+import org.springframework.web.server.session.WebSessionStore;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
 
@@ -54,7 +66,6 @@ class OAuth2SessionRefreshWebFilterTest {
     private ServerOAuth2AuthorizedClientRepository clientRepository;
     private RedisRefreshLockService lockService;
     private ReactiveJwtDecoder jwtDecoder;
-    private ServerSecurityContextRepository securityContextRepository;
     private OAuth2SessionRefreshWebFilter filter;
 
     @BeforeEach
@@ -63,7 +74,6 @@ class OAuth2SessionRefreshWebFilterTest {
         clientRepository = mock(ServerOAuth2AuthorizedClientRepository.class);
         lockService = mock(RedisRefreshLockService.class);
         jwtDecoder = mock(ReactiveJwtDecoder.class);
-        securityContextRepository = mock(ServerSecurityContextRepository.class);
         when(lockService.isRefreshInProgress(anyString())).thenReturn(Mono.just(false));
         when(lockService.wasRecentlyRefreshed(anyString())).thenReturn(Mono.just(false));
         when(lockService.markRecentlyRefreshed(anyString(), any())).thenReturn(Mono.empty());
@@ -73,7 +83,6 @@ class OAuth2SessionRefreshWebFilterTest {
                 jwtDecoder,
                 new KeycloakAuthoritiesExtractor(),
                 lockService,
-                securityContextRepository,
                 Duration.ofSeconds(60),
                 Duration.ofSeconds(30),
                 Duration.ofSeconds(10),
@@ -248,7 +257,7 @@ class OAuth2SessionRefreshWebFilterTest {
         assertThat(exchange.getResponse().getStatusCode()).isNull();
         assertThat(chainCalls).hasValue(1);
         verify(clientManager, never()).authorize(any());
-        verify(securityContextRepository, never()).save(any(), any());
+        verify(session, never()).changeSessionId();
         verify(session, never()).save();
     }
 
@@ -279,7 +288,6 @@ class OAuth2SessionRefreshWebFilterTest {
         when(lockService.release(lock)).thenReturn(Mono.empty());
         when(clientManager.authorize(any())).thenReturn(refreshResult.asMono());
         when(jwtDecoder.decode("access-token")).thenReturn(Mono.just(refreshedJwt));
-        when(securityContextRepository.save(any(), any())).thenReturn(Mono.empty());
 
         Mono<Void> firstRequest = filter.filter(firstExchange, ignored -> {
             chainCalls.incrementAndGet();
@@ -303,7 +311,7 @@ class OAuth2SessionRefreshWebFilterTest {
         verify(lockService, times(2)).tryAcquire(anyString(), any());
         verify(lockService, times(1)).release(lock);
         verify(clientRepository, never()).saveAuthorizedClient(any(), any(), any());
-        verify(securityContextRepository, times(1)).save(any(), any());
+        verify(firstSession, never()).changeSessionId();
         verify(firstSession, times(1)).save();
         verify(secondSession, never()).save();
     }
@@ -340,7 +348,6 @@ class OAuth2SessionRefreshWebFilterTest {
         when(lockService.release(secondLock)).thenReturn(Mono.empty());
         when(clientManager.authorize(any())).thenReturn(Mono.just(refreshedClient));
         when(jwtDecoder.decode("access-token")).thenReturn(Mono.just(refreshedJwt));
-        when(securityContextRepository.save(any(), any())).thenReturn(Mono.empty());
 
         filter.filter(firstExchange, ignored -> {
             chainCalls.incrementAndGet();
@@ -407,7 +414,6 @@ class OAuth2SessionRefreshWebFilterTest {
         when(lockService.release(lock)).thenReturn(Mono.empty());
         when(clientManager.authorize(any())).thenReturn(Mono.just(refreshedClient));
         when(jwtDecoder.decode("access-token")).thenReturn(Mono.just(refreshedJwt));
-        when(securityContextRepository.save(any(), any())).thenReturn(Mono.empty());
 
         assertThatThrownBy(() -> filter.filter(exchange, ignored -> {
             chainCalls.incrementAndGet();
@@ -484,7 +490,7 @@ class OAuth2SessionRefreshWebFilterTest {
         when(lockService.release(lock)).thenReturn(Mono.empty());
         when(clientManager.authorize(any())).thenReturn(Mono.just(refreshedClient));
         when(jwtDecoder.decode("access-token")).thenReturn(Mono.just(refreshedJwt));
-        when(securityContextRepository.save(any(), any())).thenReturn(Mono.empty());
+        String originalId = exchange.getSession().block().getId();
 
         filter.filter(exchange, routedExchange -> routedExchange.getPrincipal()
                 .cast(Authentication.class)
@@ -496,8 +502,74 @@ class OAuth2SessionRefreshWebFilterTest {
                 .contains("ROLE_admin")
                 .doesNotContain("ROLE_user");
         verify(clientRepository, never()).saveAuthorizedClient(any(), any(), any());
-        verify(securityContextRepository, times(1)).save(any(), any());
+        assertThat(exchange.getSession().block().getId()).isEqualTo(originalId);
+        assertThat(new WebSessionServerSecurityContextRepository().load(exchange).block().getAuthentication())
+                .isSameAs(routedAuthentication.get());
         verify(lockService).release(lock);
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named = "test.redis.port", matches = "[0-9]+")
+    void parallelRequestCanSaveAfterRefreshAndOriginalCookieStillLoadsUpdatedClient() {
+        var connection = new LettuceConnectionFactory("127.0.0.1", Integer.getInteger("test.redis.port"));
+        connection.afterPropertiesSet();
+        try {
+            var serialization = RedisSerializationContext.<String, Object>newSerializationContext(RedisSerializer.java())
+                    .key(RedisSerializer.string()).hashKey(RedisSerializer.string()).build();
+            var repository = new ReactiveRedisSessionRepository(new ReactiveRedisTemplate<>(connection, serialization));
+            repository.setDefaultMaxInactiveInterval(Duration.ofMinutes(2));
+            var store = new SpringSessionWebSessionStore<>(repository);
+            var contexts = new WebSessionServerSecurityContextRepository();
+            var clients = new WebSessionServerOAuth2AuthorizedClientRepository();
+            var locks = new RedisRefreshLockService(new ReactiveStringRedisTemplate(connection));
+            var auth = authentication();
+            WebSession login = store.createWebSession().block();
+            String beforeLogin = login.getId();
+            var initial = exchange(auth, login);
+            contexts.save(initial, new SecurityContextImpl(auth)).block();
+            assertThat(login.getId()).isNotEqualTo(beforeLogin);
+            clients.saveAuthorizedClient(authorizedClient(NOW.minusSeconds(1)), auth, initial).block();
+            login.save().block();
+            String cookie = login.getId();
+            when(jwtDecoder.decode("access-token")).thenReturn(Mono.just(Jwt.withTokenValue("access-token")
+                    .header("alg", "RS256").subject("user-1")
+                    .claim("realm_access", Map.of("roles", List.of("admin"))).build()));
+            for (int cycle = 0; cycle < 3; cycle++) {
+                Instant now = NOW.plusSeconds(cycle * 901L);
+                var refresh = new OAuth2SessionRefreshWebFilter(clientManager, clients, jwtDecoder,
+                        new KeycloakAuthoritiesExtractor(), locks, Duration.ofSeconds(60),
+                        Duration.ofSeconds(30), Duration.ofSeconds(10), "GAME_SESSION", false,
+                        Clock.fixed(now, ZoneOffset.UTC));
+                var owner = exchange(auth, store.retrieveSession(cookie).block());
+                var parallel = loadParallelRequests(store, cookie);
+                var updated = authorizedClient(now.plusSeconds(900));
+                when(clientManager.authorize(any())).thenReturn(
+                        Mono.defer(() -> clients.saveAuthorizedClient(updated, auth, owner).thenReturn(updated)));
+
+                refresh.filter(owner, request -> Mono.empty()).block();
+                assertThat(owner.getResponse().getStatusCode()).isNull();
+                Flux.fromIterable(parallel).flatMap(WebSession::save).then().block();
+                WebSession persisted = store.retrieveSession(cookie).block();
+                assertThat(persisted).isNotNull();
+                var next = exchange(auth, persisted);
+                assertThat(contexts.load(next).block().getAuthentication().getAuthorities())
+                        .extracting(a -> a.getAuthority()).contains("ROLE_admin");
+                assertThat(clients.loadAuthorizedClient("keycloak", auth, next).block().getAccessToken().getExpiresAt())
+                        .isEqualTo(now.plusSeconds(900));
+                // Simulate expiry of the short-lived marker between simulated 15-minute cycles.
+                new ReactiveStringRedisTemplate(connection).delete("game:gateway:recent-refresh:" + cookie).block();
+            }
+            verify(clientManager, times(3)).authorize(any());
+            store.removeSession(cookie).block();
+        } finally {
+            connection.destroy();
+        }
+    }
+
+    private List<WebSession> loadParallelRequests(WebSessionStore store, String cookie) {
+        var sessions = Flux.range(0, 12).flatMap(i -> store.retrieveSession(cookie)).collectList().block();
+        assertThat(sessions).hasSize(12);
+        return sessions;
     }
 
     private MockServerWebExchange exchange(OAuth2AuthenticationToken authentication) {
