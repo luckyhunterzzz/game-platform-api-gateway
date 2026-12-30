@@ -119,7 +119,6 @@ public class SecurityConfig {
                 jwtDecoder,
                 authoritiesExtractor,
                 refreshLockService,
-                securityContextRepository,
                 refreshClockSkew,
                 refreshLockTtl,
                 refreshRequestTimeout,
